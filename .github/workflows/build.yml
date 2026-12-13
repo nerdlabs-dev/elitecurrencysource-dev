@@ -363,6 +363,15 @@ jobs:
           - runner: macos-15-intel
             arch: x86_64
             gui: false
+    # Homebrew no longer ships prebuilt Intel packages for every dependency, and
+    # by default it upgrades (rebuilds from source) everything already on the
+    # runner that a new package depends on, which took hours on Intel. Install
+    # only what's missing, and give up after 90 minutes instead of 6 hours.
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_UPGRADE: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
     steps:
       - uses: actions/checkout@v4
 
