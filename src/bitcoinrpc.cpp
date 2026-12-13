@@ -328,6 +328,7 @@ static const CRPCCommand vRPCCommands[] =
     { "addnode",               &addnode,                 true,  true },
     { "getaddednodeinfo",      &getaddednodeinfo,        true,  true },
     { "disconnectnode",        &disconnectnode,          true,  true },
+    { "findpeers",             &findpeers,               true,  true },
     { "getnettotals",          &getnettotals,            true,  true },
     { "getnetworkinfo",        &getnetworkinfo,          true,  true },
     { "setban",                &setban,                  true,  true },

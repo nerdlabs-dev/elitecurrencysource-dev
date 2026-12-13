@@ -16,6 +16,8 @@ Faster sync - after 2 minutes on a sync peer, moves to a peer of the same or new
 Faster sync - while syncing from an older wallet, every 2 minutes the newest older outbound peer is dropped so a fresh address is tried, until a 3.0+ node turns up (at least 4 outbound peers stay)
 Added - Peers tab: right-click a peer to disconnect it; Ping column shows the best ping (details show best, last and waiting)
 Added - getpeerinfo: minping
+Added - Peers tab: "Try seed nodes" (looks the DNS seeds up again and tries every seed node at once, up to 1 minute) and "Try all known peers" (every address in peers.dat, previously connected first, up to 5 minutes); 16 connections tried in parallel until the outbound slots are full
+Added - findpeers [seeds|all] RPC, the same as the two Peers tab buttons
 Faster sync - blocks offered by the sync peer are requested immediately (no 2 minute retry delay)
 Faster sync - larger database cache by default (-dbcache=100)
 Faster sync - sync peer is picked from the tallest peers (newer wallets first among them), not a peer that is itself still syncing

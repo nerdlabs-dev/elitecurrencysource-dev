@@ -65,6 +65,12 @@ unsigned short GetListenPort();
 bool BindListenPort(const CService &bindAddr, std::string& strError=REF(std::string()));
 void StartNode(void* parg);
 bool StopNode();
+// "Find more peers": try many addresses at once instead of waiting.
+// FIND_PEERS_SEEDS: the seed nodes; FIND_PEERS_ALL: every address in peers.dat.
+// Returns false if a search is already running or the node isn't connecting out.
+enum { FIND_PEERS_SEEDS = 1, FIND_PEERS_ALL = 2 };
+bool FindMorePeersNow(int nMode);
+bool IsFindingPeers();
 
 enum
 {

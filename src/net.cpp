@@ -1222,9 +1222,10 @@ void ThreadDNSAddressSeed(void* parg)
     printf("ThreadDNSAddressSeed exited\n");
 }
 
-void ThreadDNSAddressSeed2(void* parg)
+// Look the DNS seed names up and add what they return to the address book.
+// Returns how many addresses were found; also appends them to *pvFound.
+static int QueryDNSSeeds(vector<CAddress>* pvFound = NULL)
 {
-    printf("ThreadDNSAddressSeed started\n");
     int found = 0;
 
     if (!fTestNet)
@@ -1249,10 +1250,18 @@ void ThreadDNSAddressSeed2(void* parg)
                     }
                 }
                 addrman.Add(vAdd, CNetAddr(strDNSSeed[seed_idx][0], true));
+                if (pvFound)
+                    pvFound->insert(pvFound->end(), vAdd.begin(), vAdd.end());
             }
         }
     }
+    return found;
+}
 
+void ThreadDNSAddressSeed2(void* parg)
+{
+    printf("ThreadDNSAddressSeed started\n");
+    int found = QueryDNSSeeds();
     printf("%d addresses found from DNS seeds\n", found);
 }
 
@@ -1702,6 +1711,181 @@ void ThreadOpenAddedConnections2(void* parg)
         fWakeAddedConnections = false;
         vnThreadsRunning[THREAD_ADDEDCONNECTIONS]++;
     }
+}
+
+// "Find more peers" (two buttons on the Peers tab, and the findpeers RPC).
+// Instead of the normal pace of one address every few seconds, try a list of
+// addresses many at a time, ignoring the usual "tried in the last 10 minutes"
+// wait:
+//   FIND_PEERS_SEEDS: the DNS seeds (looked up again) and the built-in seed nodes
+//   FIND_PEERS_ALL:   every address in the address book (peers.dat), ones we
+//                     have connected to before first
+// Uses the same outbound slots and rules as normal connections (one peer per
+// network group, bans), and stops when the slots are full, the list runs out
+// or the time limit passes. StopNode waits for any worker still connecting.
+static CCriticalSection cs_findPeers;
+static bool fFindingPeers = false;
+static int nFindPeersWorkers = 0;
+static int64_t nFindPeersStarted = 0, nFindPeersMaxSeconds = 0;
+static vector<CAddress> vFindPeersQueue;
+static int nFindPeersTried = 0, nFindPeersConnected = 0;
+static const int FIND_PEERS_WORKERS = 16;
+
+static bool FindPeersNext(CAddress& addrRet)
+{
+    LOCK(cs_findPeers);
+    if (fShutdown || vFindPeersQueue.empty() || GetTime() - nFindPeersStarted > nFindPeersMaxSeconds)
+        return false;
+    addrRet = vFindPeersQueue.back();
+    vFindPeersQueue.pop_back();
+    nFindPeersTried++;
+    return true;
+}
+
+static void FindPeersWorkerDone()
+{
+    LOCK(cs_findPeers);
+    if (--nFindPeersWorkers == 0)
+    {
+        printf("Find more peers: tried %d addresses, connected to %d\n", nFindPeersTried, nFindPeersConnected);
+        vFindPeersQueue.clear();
+        fFindingPeers = false;
+    }
+}
+
+static void ThreadFindPeersWorker()
+{
+    RenameThread("1337-findpeers");
+    try
+    {
+        CAddress addr;
+        while (!fShutdown && semOutbound && FindPeersNext(addr))
+        {
+            // skip groups we already have a peer in (checked here, as another
+            // worker may have just connected to one)
+            bool fHaveGroup = false;
+            {
+                LOCK(cs_vNodes);
+                BOOST_FOREACH(CNode* pnode, vNodes)
+                    if (!pnode->fInbound && pnode->addr.GetGroup() == addr.GetGroup())
+                        fHaveGroup = true;
+            }
+            if (fHaveGroup)
+                continue;
+            CSemaphoreGrant grant(*semOutbound, true);
+            if (!grant)
+                break; // outbound slots are full: nothing more to do
+            if (OpenNetworkConnection(addr, &grant))
+            {
+                LOCK(cs_findPeers);
+                nFindPeersConnected++;
+            }
+        }
+    }
+    catch (std::exception& e) {
+        PrintException(&e, "ThreadFindPeersWorker()");
+    }
+    FindPeersWorkerDone();
+}
+
+static void ThreadFindPeers(int nMode)
+{
+    RenameThread("1337-findpeers");
+    vector<CAddress> vList;
+    if (nMode == FIND_PEERS_SEEDS)
+    {
+        printf("Find more peers: trying the seed nodes\n");
+        QueryDNSSeeds(&vList);
+        vector<CAddress> vFixed;
+        for (unsigned int i = 0; i < ARRAYLEN(pnSeed); i++)
+        {
+            struct in_addr ip;
+            memcpy(&ip, &pnSeed[i], sizeof(ip));
+            CAddress addr(CService(ip, GetDefaultPort()));
+            addr.nTime = GetTime() - GetRand(7*24*60*60) - 7*24*60*60;
+            vFixed.push_back(addr);
+        }
+        vList.insert(vList.end(), vFixed.begin(), vFixed.end());
+        addrman.Add(vFixed, CNetAddr("127.0.0.1"));
+    }
+    else
+    {
+        printf("Find more peers: trying every known address\n");
+        vList = addrman.GetAll();
+    }
+
+    // drop duplicates and ones we can't use, keeping the order
+    set<CService> setSeen;
+    vector<CAddress> vQueue;
+    BOOST_FOREACH(const CAddress& addr, vList)
+    {
+        if (!addr.IsValid() || !addr.IsRoutable() || IsLocal(addr) || IsLimited(addr) || !setSeen.insert(addr).second)
+            continue;
+        vQueue.push_back(addr);
+    }
+    reverse(vQueue.begin(), vQueue.end()); // workers take from the back
+
+    LOCK(cs_findPeers);
+    vFindPeersQueue.swap(vQueue);
+    printf("Find more peers: %u addresses to try\n", (unsigned)vFindPeersQueue.size());
+    nFindPeersWorkers = 0;
+    for (int i = 0; i < FIND_PEERS_WORKERS && !fShutdown; i++)
+    {
+        try {
+            boost::thread(&ThreadFindPeersWorker).detach();
+            nFindPeersWorkers++;
+        } catch (...) {
+            break; // couldn't start another thread: go with the ones we have
+        }
+    }
+    if (nFindPeersWorkers == 0)
+    {
+        vFindPeersQueue.clear();
+        fFindingPeers = false;
+    }
+}
+
+bool FindMorePeersNow(int nMode)
+{
+    // not before networking has started, and not with -connect (only those peers)
+    if (fShutdown || semOutbound == NULL || (mapArgs.count("-connect") && mapMultiArgs["-connect"].size() > 0))
+        return false;
+    {
+        LOCK(cs_findPeers);
+        if (fFindingPeers)
+            return false;
+        fFindingPeers = true;
+        nFindPeersStarted = GetTime();
+        nFindPeersMaxSeconds = (nMode == FIND_PEERS_SEEDS) ? 60 : 300;
+        nFindPeersTried = nFindPeersConnected = 0;
+        nFindPeersWorkers = 0;
+    }
+    try {
+        boost::thread(&ThreadFindPeers, nMode).detach();
+    } catch (...) {
+        LOCK(cs_findPeers);
+        fFindingPeers = false;
+        return false;
+    }
+    return true;
+}
+
+bool IsFindingPeers()
+{
+    LOCK(cs_findPeers);
+    return fFindingPeers;
+}
+
+// Wait (up to ~7 s, longer than one connect attempt) for "Find more peers"
+// workers to finish, so none is still connecting while the node shuts down
+static void WaitForFindPeers()
+{
+    {
+        LOCK(cs_findPeers);
+        vFindPeersQueue.clear();
+    }
+    for (int i = 0; i < 70 && IsFindingPeers(); i++)
+        MilliSleep(100);
 }
 
 // if successful, this moves the passed grant to the constructed node
@@ -2488,6 +2672,7 @@ bool StopNode()
     if (semOutbound)
         for (int i=0; i<MAX_OUTBOUND_CONNECTIONS; i++)
             semOutbound->post();
+    WaitForFindPeers();
     do
     {
         int nThreadsRunning = 0;
