@@ -189,6 +189,7 @@ public:
     uint64_t nRecvBytes;
     double dPingTime;       // seconds, 0 if not measured yet
     double dPingWait;       // seconds since an unanswered ping was sent, 0 if none
+    double dMinPing;        // seconds, best (lowest) ping measured, 0 if none
     std::string addrLocal;
     bool fSyncNode;
     bool fAddedNode;
@@ -237,6 +238,9 @@ public:
     uint64_t nPingNonceSent;    // nonce of the unanswered ping, 0 if none
     int64_t nPingUsecStart;     // when it was sent (microseconds)
     int64_t nPingUsecTime;      // last measured round trip (microseconds), 0 if none
+    // Best (lowest) round trip measured: the peer's real network distance.
+    // The last ping can be inflated by blocks queued ahead of the pong.
+    int64_t nMinPingUsecTime;
     bool fPingQueued;           // send a ping on the next SendMessages
 protected:
 
@@ -257,6 +261,7 @@ public:
     int nSyncStallHeight;       // our height at the last firing
     int nSyncContinueHeight;    // our height when we last asked for the next batch unprompted
     int64_t nSyncAvoidUntil;    // don't pick this peer to sync from before this time
+    int nSyncReleases;          // times we gave up downloading from it (ReleaseSyncNode)
     bool fStartSync;            // chosen as sync peer; send it getblocks next time round
     int nStartingHeight;
     int nKnownHeight;           // highest block this peer is known to have: the height in
@@ -307,6 +312,7 @@ public:
         nPingNonceSent = 0;
         nPingUsecStart = 0;
         nPingUsecTime = 0;
+        nMinPingUsecTime = 0;
         fPingQueued = false;
         nRefCount = 0;
         hashContinue = 0;
@@ -317,6 +323,7 @@ public:
         nSyncStallHeight = -1;
         nSyncContinueHeight = -1;
         nSyncAvoidUntil = 0;
+        nSyncReleases = 0;
         fStartSync = false;
         nStartingHeight = -1;
         nKnownHeight = -1;

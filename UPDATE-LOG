@@ -11,6 +11,11 @@ Faster sync - sync peer is chosen and replaced when it stalls or disconnects (wa
 Faster sync - stall watchdog asks again after 60s without a new block, switches peer after two stalls
 Fix - sync paused after every batch past block 17280: peers pointed downloaders back at their last proof-of-work block (17280, the end of PoW) to continue, which got nothing new; now they point at their best block, and the wallet continues from its own tip when an older peer still names 17280 (local test: 185s -> 8s)
 Faster sync - if the sync peer goes quiet for 5s after a batch, the wallet asks for the next batch itself instead of waiting for a new network block
+Faster sync - sync peer: 3.0+ wallets first (even one given up on earlier, up to 3 times), older wallets only when no 3.0+ peer can serve; lowest ping wins among equals
+Faster sync - after 2 minutes on a sync peer, moves to a peer of the same or newer version whose best ping is at most half (and 250 ms lower)
+Faster sync - while syncing from an older wallet, every 2 minutes the newest older outbound peer is dropped so a fresh address is tried, until a 3.0+ node turns up (at least 4 outbound peers stay)
+Added - Peers tab: right-click a peer to disconnect it; Ping column shows the best ping (details show best, last and waiting)
+Added - getpeerinfo: minping
 Faster sync - blocks offered by the sync peer are requested immediately (no 2 minute retry delay)
 Faster sync - larger database cache by default (-dbcache=100)
 Faster sync - sync peer is picked from the tallest peers (newer wallets first among them), not a peer that is itself still syncing

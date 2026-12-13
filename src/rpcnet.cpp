@@ -71,6 +71,8 @@ Value getpeerinfo(const Array& params, bool fHelp)
             obj.push_back(Pair("pingtime", stats.dPingTime));
         if (stats.dPingWait > 0)
             obj.push_back(Pair("pingwait", stats.dPingWait));
+        if (stats.dMinPing > 0)
+            obj.push_back(Pair("minping", stats.dMinPing));
         obj.push_back(Pair("version", stats.nVersion));
         obj.push_back(Pair("subver", stats.strSubVer));
         obj.push_back(Pair("inbound", stats.fInbound));

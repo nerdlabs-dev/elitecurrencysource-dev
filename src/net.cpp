@@ -638,6 +638,7 @@ void CNode::copyStats(CNodeStats &stats)
     X(nRecvBytes);
     stats.dPingTime = ((double)nPingUsecTime) / 1e6;
     stats.dPingWait = nPingNonceSent ? ((double)(GetTimeMicros() - nPingUsecStart)) / 1e6 : 0;
+    stats.dMinPing = ((double)nMinPingUsecTime) / 1e6;
     stats.addrLocal = addrLocal.IsValid() ? addrLocal.ToString() : "";
     stats.fSyncNode = IsSyncNode(this);
     X(fAddedNode);
@@ -1785,14 +1786,30 @@ static bool IsPreferredSyncVersion(const CNode* pnode)
     return PeerClientVersion(pnode) >= MIN_SYNC_PEER_VERSION;
 }
 
-// Among peers that are tall enough (see StartSync): preferred versions win,
-// then the one we heard from most recently
-static int64_t NodeSyncScore(const CNode* pnode)
+// A peer's network distance in microseconds: the best (lowest) ping we've
+// measured to it. Not the latest ping: a pong waits behind every block queued
+// ahead of it, so while we're busy checking a batch of blocks the latest ping
+// to the peer we download from can read a minute or more, however close it is.
+// Not measured yet: UNKNOWN_PING_USEC, so a peer we know is close beats one we
+// know nothing about.
+static const int64_t UNKNOWN_PING_USEC = 2 * 1000000;
+static int64_t PeerPingUsec(const CNode* pnode)
 {
-    int64_t nScore = pnode->nLastRecv;
-    if (IsPreferredSyncVersion(pnode))
-        nScore += (int64_t)1 << 62;
-    return nScore;
+    if (pnode->nMinPingUsecTime > 0)
+        return pnode->nMinPingUsecTime;
+    if (pnode->nPingUsecTime > 0)
+        return pnode->nPingUsecTime;
+    return UNKNOWN_PING_USEC;
+}
+
+// Among peers of the same version tier, the lowest best ping wins; equal pings
+// (rare), the one we heard from most recently
+static bool BetterSyncPeer(const CNode* a, const CNode* b)
+{
+    int64_t pa = PeerPingUsec(a), pb = PeerPingUsec(b);
+    if (pa != pb)
+        return pa < pb;
+    return a->nLastRecv > b->nLastRecv;
 }
 
 std::atomic<bool> fCatchingUp(false);
@@ -1902,6 +1919,7 @@ bool IsSyncNode(const CNode* pnode)
 void ReleaseSyncNode(CNode* pnode, int64_t nSeconds)
 {
     pnode->nSyncAvoidUntil = GetTime() + nSeconds;
+    pnode->nSyncReleases++;
     LOCK(cs_vNodes);
     if (pnode == pnodeSync)
         pnodeSync = NULL;   // ThreadMessageHandler picks a new one
@@ -1922,42 +1940,52 @@ int GetBestPeerHeight()
 // Height comes first: only peers within SYNC_HEIGHT_SLACK blocks of the height
 // peers agree on are candidates, so a new node neither latches onto another
 // node that is itself still syncing nor follows a lone peer on a much taller
-// fork. Among those, newer wallets win, then the peer we heard from most
-// recently. Peers we recently gave up on (ReleaseSyncNode)
-// are only used if there's no one else.
+// fork.
+// Then version: a 3.0+ peer (MIN_SYNC_PEER_VERSION) is always used if there is
+// one, even one we gave up on a little while ago (unless it has failed us
+// MAX_PREFERRED_RETRIES times); an older wallet only when no 3.0+ peer can
+// serve us. Within a tier, the lowest best ping wins.
+static const int MAX_PREFERRED_RETRIES = 3;
+static int64_t nSyncNodeSince = 0;   // when the current sync peer was picked
 static void StartSync(const vector<CNode*>& vNodesIn)
 {
+    // Passes, best first: 3.0+ peers, then 3.0+ peers we recently gave up on,
+    // then older peers, then any peer we gave up on.
     int64_t nNow = GetTime();
-    for (int nPass = 0; nPass < 2; nPass++)
+    for (int nPass = 0; nPass < 4; nPass++)
     {
-        bool fUseAvoided = (nPass == 1);
+        bool fPreferredOnly = (nPass < 2);
+        bool fUseAvoided = (nPass % 2 == 1);
 
         int nMaxHeight = AgreedPeerHeight(vNodesIn, fUseAvoided, nNow);
+        if (nMaxHeight < 0 && fUseAvoided)
+            nMaxHeight = AgreedPeerHeight(vNodesIn, false, nNow);
         if (nMaxHeight < 0)
             continue;
 
         CNode* pnodeNewSync = NULL;
-        int64_t nBestScore = 0;
         BOOST_FOREACH(CNode* pnode, vNodesIn)
         {
             if (pnode->fDisconnect || !CanSyncFrom(pnode) || (pnode->nSyncAvoidUntil > nNow) != fUseAvoided)
                 continue;
+            if (fPreferredOnly && (!IsPreferredSyncVersion(pnode) ||
+                                   (fUseAvoided && pnode->nSyncReleases >= MAX_PREFERRED_RETRIES)))
+                continue;
+            if (nPass == 2 && IsPreferredSyncVersion(pnode))
+                continue;
             if (PeerHeight(pnode) < nMaxHeight - SYNC_HEIGHT_SLACK || !HeightAgreed(pnode, nMaxHeight))
                 continue;
-            int64_t nScore = NodeSyncScore(pnode);
-            if (pnodeNewSync == NULL || nScore > nBestScore)
-            {
+            if (pnodeNewSync == NULL || BetterSyncPeer(pnode, pnodeNewSync))
                 pnodeNewSync = pnode;
-                nBestScore = nScore;
-            }
         }
         if (pnodeNewSync)
         {
-            printf("sync: downloading blocks from %s (%s, height %d; peers agree on %d, us %d)\n",
+            printf("sync: downloading blocks from %s (%s, height %d, ping %d ms; peers agree on %d, us %d)\n",
                    pnodeNewSync->addrName.c_str(), pnodeNewSync->strSubVer.c_str(),
-                   pnodeNewSync->nKnownHeight, nMaxHeight, nBestHeight);
+                   pnodeNewSync->nKnownHeight, (int)(PeerPingUsec(pnodeNewSync) / 1000), nMaxHeight, nBestHeight);
             pnodeNewSync->fStartSync = true;
             pnodeSync = pnodeNewSync;
+            nSyncNodeSince = nNow;
             return;
         }
     }
@@ -1983,6 +2011,7 @@ static void SwitchIfSyncNodeExhausted(const vector<CNode*>& vNodesIn)
             printf("sync: %s has no more blocks for us (height %d), %s is at %d, switching\n",
                    pnodeSync->addrName.c_str(), nBestHeight, pnode->addrName.c_str(), pnode->nKnownHeight);
             pnodeSync->nSyncAvoidUntil = nNow + 10 * 60;
+            pnodeSync->nSyncReleases++;
             pnodeSync = NULL;
             StartSync(vNodesIn);
             return;
@@ -1990,8 +2019,9 @@ static void SwitchIfSyncNodeExhausted(const vector<CNode*>& vNodesIn)
     }
 }
 
-// The sync peer is older than MIN_SYNC_PEER_VERSION (50-block batches) but a
-// preferred-version peer at the agreed height is available: switch to it.
+// The sync peer is older than MIN_SYNC_PEER_VERSION but a 3.0+ peer at the
+// agreed height is connected (even one we gave up on earlier, unless it has
+// failed us MAX_PREFERRED_RETRIES times): switch to it.
 // Only ever from old to new, so it can't flip back and forth. Called with
 // cs_vNodes held.
 static void UpgradeSyncNodeIfOld(const vector<CNode*>& vNodesIn)
@@ -2002,17 +2032,99 @@ static void UpgradeSyncNodeIfOld(const vector<CNode*>& vNodesIn)
     int nAgreed = AgreedPeerHeight(vNodesIn, false, nNow);
     BOOST_FOREACH(CNode* pnode, vNodesIn)
     {
-        if (pnode == pnodeSync || pnode->fDisconnect || !CanSyncFrom(pnode) || pnode->nSyncAvoidUntil > nNow ||
-            !IsPreferredSyncVersion(pnode) || !HeightAgreed(pnode, nAgreed) || PeerHeight(pnode) <= nBestHeight)
+        if (pnode == pnodeSync || pnode->fDisconnect || !CanSyncFrom(pnode) ||
+            !IsPreferredSyncVersion(pnode) || !HeightAgreed(pnode, nAgreed) || PeerHeight(pnode) <= nBestHeight ||
+            (pnode->nSyncAvoidUntil > nNow && pnode->nSyncReleases >= MAX_PREFERRED_RETRIES))
             continue;
         printf("sync: %s (%s) is an older wallet, switching to %s (%s)\n",
                pnodeSync->addrName.c_str(), pnodeSync->strSubVer.c_str(),
                pnode->addrName.c_str(), pnode->strSubVer.c_str());
+        pnode->nSyncAvoidUntil = 0;
         pnodeSync->nSyncAvoidUntil = nNow + 10 * 60;
+        pnodeSync->nSyncReleases++;
         pnodeSync = NULL;
         StartSync(vNodesIn);
         return;
     }
+}
+
+// Another peer of the same or a newer version tier is much closer than the
+// sync peer (best pings: at most half, and at least PING_SWITCH_MARGIN_USEC
+// less): move to it. Only after the sync peer has had SYNC_PING_SETTLE seconds,
+// so pings have been measured, and the peer left is avoided for 10 minutes, so
+// this can't flip back and forth. Called with cs_vNodes held.
+static const int64_t PING_SWITCH_MARGIN_USEC = 250 * 1000;
+static const int64_t SYNC_PING_SETTLE = 2 * 60;
+static void SwitchIfSyncNodeSlow(const vector<CNode*>& vNodesIn)
+{
+    if (pnodeSync == NULL)
+        return;
+    int64_t nNow = GetTime();
+    if (nNow - nSyncNodeSince < SYNC_PING_SETTLE)
+        return;
+    int64_t nSyncPing = PeerPingUsec(pnodeSync);
+    bool fSyncPreferred = IsPreferredSyncVersion(pnodeSync);
+    int nAgreed = AgreedPeerHeight(vNodesIn, false, nNow);
+    CNode* pnodeBest = NULL;
+    BOOST_FOREACH(CNode* pnode, vNodesIn)
+    {
+        if (pnode == pnodeSync || pnode->fDisconnect || !CanSyncFrom(pnode) || pnode->nSyncAvoidUntil > nNow ||
+            (fSyncPreferred && !IsPreferredSyncVersion(pnode)) ||
+            !HeightAgreed(pnode, nAgreed) || PeerHeight(pnode) <= nBestHeight ||
+            pnode->nMinPingUsecTime <= 0)
+            continue;
+        int64_t nPing = PeerPingUsec(pnode);
+        if (nPing * 2 <= nSyncPing && nSyncPing - nPing >= PING_SWITCH_MARGIN_USEC &&
+            (pnodeBest == NULL || nPing < PeerPingUsec(pnodeBest)))
+            pnodeBest = pnode;
+    }
+    if (pnodeBest == NULL)
+        return;
+    printf("sync: %s best ping %d ms, %s (%s) is closer at %d ms, switching\n",
+           pnodeSync->addrName.c_str(), (int)(nSyncPing / 1000),
+           pnodeBest->addrName.c_str(), pnodeBest->strSubVer.c_str(), (int)(PeerPingUsec(pnodeBest) / 1000));
+    pnodeSync->nSyncAvoidUntil = nNow + 10 * 60;
+    pnodeSync->nSyncReleases++;
+    pnodeSync = NULL;
+    StartSync(vNodesIn);
+}
+
+// Catching up from an older wallet because no 3.0+ peer is connected: every
+// couple of minutes, drop one older outbound peer that we aren't downloading
+// from, so the connection thread dials a fresh address and may find a 3.0+
+// node. The newest older peer goes, so the long-standing peers stay. Inbound
+// peers, the sync peer and 3.0+ peers are never dropped, and at least 4
+// outbound connections stay up. Called with cs_vNodes held.
+static const int64_t SEEK_PREFERRED_INTERVAL = 2 * 60;
+static void SeekPreferredSyncPeer(const vector<CNode*>& vNodesIn)
+{
+    static int64_t nLastSeek = 0;
+    if (!fCatchingUp || pnodeSync == NULL || IsPreferredSyncVersion(pnodeSync))
+        return;
+    int64_t nNow = GetTime();
+    if (nNow - nLastSeek < SEEK_PREFERRED_INTERVAL)
+        return;
+    int nOutbound = 0;
+    CNode* pnodeDrop = NULL;
+    BOOST_FOREACH(CNode* pnode, vNodesIn)
+    {
+        if (pnode->fDisconnect || !pnode->fSuccessfullyConnected)
+            continue;
+        if (IsPreferredSyncVersion(pnode))
+            return;                 // UpgradeSyncNodeIfOld will move to it
+        if (pnode->fInbound)
+            continue;
+        nOutbound++;
+        if (pnode != pnodeSync && !pnode->fOneShot && !pnode->fAddedNode &&
+            (pnodeDrop == NULL || pnode->nTimeConnected > pnodeDrop->nTimeConnected))
+            pnodeDrop = pnode;
+    }
+    nLastSeek = nNow;
+    if (pnodeDrop == NULL || nOutbound <= 4)
+        return;
+    printf("sync: no 3.0+ peer connected, dropping %s (%s) to look for one\n",
+           pnodeDrop->addrName.c_str(), pnodeDrop->strSubVer.c_str());
+    pnodeDrop->fDisconnect = true;
 }
 
 // Wakes the message handler when a whole message has arrived
@@ -2051,6 +2163,9 @@ void ThreadMessageHandler2(void* parg)
                 SwitchIfSyncNodeExhausted(vNodesCopy);
                 if (pnodeSync)
                     UpgradeSyncNodeIfOld(vNodesCopy);
+                if (pnodeSync)
+                    SwitchIfSyncNodeSlow(vNodesCopy);
+                SeekPreferredSyncPeer(vNodesCopy);
             }
 
             // Catching up: well behind the height our peers agree on. If

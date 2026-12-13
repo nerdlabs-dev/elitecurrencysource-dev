@@ -3870,7 +3870,11 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             {
                 int64_t nPingUsecTime = nPingUsecEnd - pfrom->nPingUsecStart;
                 if (nPingUsecTime > 0)
+                {
                     pfrom->nPingUsecTime = nPingUsecTime;
+                    if (pfrom->nMinPingUsecTime == 0 || nPingUsecTime < pfrom->nMinPingUsecTime)
+                        pfrom->nMinPingUsecTime = nPingUsecTime;
+                }
                 pfrom->nPingNonceSent = 0;
             }
             else if (nonce == 0)

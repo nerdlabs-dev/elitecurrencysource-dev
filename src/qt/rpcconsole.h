@@ -48,6 +48,8 @@ private slots:
     /** Peers tab: reload the peer list (only while the tab is shown) */
     void refreshPeers();
     void showPeerDetails();
+    /** Peers tab: right-click menu (Disconnect) */
+    void showPeerMenu(const QPoint &pos);
     /** Network Traffic tab: read the byte totals for the graph */
     void sampleTraffic();
 
