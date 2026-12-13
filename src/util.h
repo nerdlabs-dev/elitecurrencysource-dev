@@ -614,6 +614,11 @@ public:
 
 bool NewThread(void(*pfn)(void*), void* parg);
 
+/** Hand memory the program has freed back to the operating system. Memory a
+    sync or a busy spell used stays reserved by the process otherwise, so the
+    task manager keeps showing its peak. Cheap; safe to call any time. */
+void ReleaseFreeMemory();
+
 #ifdef WIN32
 inline void SetThreadPriority(int nPriority)
 {

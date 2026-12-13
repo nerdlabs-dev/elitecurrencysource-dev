@@ -36,6 +36,9 @@ Memory - orphan blocks capped (-maxorphanblocksmib, default 40)
 Memory - getdata requests answered as the send buffer drains instead of all at once
 Memory - old block/transaction requests are forgotten; per-peer request queue capped
 Memory - orphan transaction pool limited to 1000
+Memory - memory the wallet has freed is handed back to the system when sync finishes and every 30 minutes (Windows, Linux, macOS), so the task manager stops showing the sync's peak
+Memory - Linux: one shared malloc pool instead of one per thread (as Bitcoin Core)
+Memory - -dbcache now sizes only the block database (100 MB default, keeps block downloads fast); the wallet database has its own -walletcache (25 MB default)
 Fix - key copies kept the wrong compressed flag; bad keys leaked memory
 Fix - MultiSend tried to send a transaction that failed to be created
 Fix - MultiSend: a disabled address no longer stops MultiSend for every other stake; a split stake no longer ends the loop early; your split-stake setting is no longer switched off for good

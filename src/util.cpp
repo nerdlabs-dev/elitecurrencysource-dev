@@ -1353,6 +1353,27 @@ boost::filesystem::path GetSpecialFolderPath(int nFolder, bool fCreate)
 }
 #endif
 
+#if defined(WIN32)
+#include <malloc.h>     // _heapmin
+#include <windows.h>    // HeapCompact
+#elif defined(__GLIBC__)
+#include <malloc.h>     // malloc_trim
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
+#endif
+
+void ReleaseFreeMemory()
+{
+#if defined(WIN32)
+    _heapmin();                              // the C runtime's heap
+    HeapCompact(GetProcessHeap(), 0);        // and the process heap
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#elif defined(__APPLE__)
+    malloc_zone_pressure_relief(NULL, 0);
+#endif
+}
+
 void runCommand(std::string strCommand)
 {
     int nErr = ::system(strCommand.c_str());
