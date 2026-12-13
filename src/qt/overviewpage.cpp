@@ -414,7 +414,12 @@ void OverviewPage::fitRoyaltyText()
         return;
     int nSize = 50;
     QFont font = GUIUtil::themeFont(GUIUtil::FontScript, nSize);
+    // horizontalAdvance is Qt 5.11+; Ubuntu 18.04 has Qt 5.9
+#if QT_VERSION >= 0x050B00
     while (nSize > 22 && QFontMetrics(font).horizontalAdvance(label->text()) > nRoom)
+#else
+    while (nSize > 22 && QFontMetrics(font).width(label->text()) > nRoom)
+#endif
         font = GUIUtil::themeFont(GUIUtil::FontScript, nSize -= 2);
     if (font != label->font())
         label->setFont(font);
