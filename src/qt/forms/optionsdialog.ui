@@ -387,6 +387,16 @@
         </widget>
        </item>	   
        <item>
+        <widget class="QCheckBox" name="thousandsSeparators">
+         <property name="toolTip">
+          <string>Show amounts with thousands separators, e.g. 12,483,920.5 instead of 12483920.5. Amounts you type, copy or export never have them.</string>
+         </property>
+         <property name="text">
+          <string>Show &amp;thousands separators in amounts</string>
+         </property>
+        </widget>
+       </item>
+       <item>
         <widget class="QCheckBox" name="displayAddresses">
          <property name="toolTip">
           <string>Whether to show Elite addresses in the transaction list or not.</string>

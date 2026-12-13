@@ -47,6 +47,7 @@ void OptionsModel::Init()
     // These are Qt-only settings:
     nDisplayUnit = settings.value("nDisplayUnit", BitcoinUnits::BTC).toInt();
     bDisplayAddresses = settings.value("bDisplayAddresses", false).toBool();
+    BitcoinUnits::setThousandsSeparators(settings.value("fThousandsSeparators", true).toBool());
     fMinimizeToTray = settings.value("fMinimizeToTray", false).toBool();
     fMinimizeOnClose = settings.value("fMinimizeOnClose", false).toBool();
     fCoinControlFeatures = settings.value("fCoinControlFeatures", false).toBool();
@@ -175,6 +176,8 @@ QVariant OptionsModel::data(const QModelIndex & index, int role) const
             return QVariant(nDisplayUnit);
         case DisplayAddresses:
             return QVariant(bDisplayAddresses);
+        case ThousandsSeparators:
+            return settings.value("fThousandsSeparators", true);
         case DetachDatabases:
             return QVariant(bitdb.GetDetach());
         case Language:
@@ -267,6 +270,14 @@ bool OptionsModel::setData(const QModelIndex & index, const QVariant & value, in
         case DisplayAddresses:
             bDisplayAddresses = value.toBool();
             settings.setValue("bDisplayAddresses", bDisplayAddresses);
+            break;
+        case ThousandsSeparators:
+            if (settings.value("fThousandsSeparators", true).toBool() != value.toBool()) {
+                settings.setValue("fThousandsSeparators", value.toBool());
+                BitcoinUnits::setThousandsSeparators(value.toBool());
+                // redraw every amount on screen
+                emit displayUnitChanged(nDisplayUnit);
+            }
             break;
         case DetachDatabases: {
             bool fDetachDB = value.toBool();

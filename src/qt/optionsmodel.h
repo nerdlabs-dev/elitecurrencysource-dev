@@ -33,6 +33,7 @@ public:
         Language,          // QString
         CoinControlFeatures, // bool
         Use1337Theme,  // bool		
+        ThousandsSeparators, // bool
         OptionIDRowCount,
     };
 
