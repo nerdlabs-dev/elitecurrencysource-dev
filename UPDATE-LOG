@@ -18,6 +18,9 @@ Added - Peers tab: right-click a peer to disconnect it; Ping column shows the be
 Added - getpeerinfo: minping
 Added - Peers tab: "Try seed nodes" (looks the DNS seeds up again and tries every seed node at once, up to 1 minute) and "Try all known peers" (every address in peers.dat, previously connected first, up to 5 minutes); 16 connections tried in parallel until the outbound slots are full
 Added - findpeers [seeds|all] RPC, the same as the two Peers tab buttons
+Builds - Windows built in MSYS2 UCRT64 (MINGW64 no longer has static Qt 5); UCRT is part of Windows 10 and 11
+Builds - Ubuntu 18.04 daemon and wallet for older Linux systems (built in an 18.04 container)
+Builds - release files are .zip (keeps the executable bit, no chmod needed), with SHA256SUMS; a release publishes even when no Apple Silicon Mac was free; a release can be rebuilt from the Actions page; a new commit no longer cancels a release build
 Faster sync - blocks offered by the sync peer are requested immediately (no 2 minute retry delay)
 Faster sync - larger database cache by default (-dbcache=100)
 Faster sync - sync peer is picked from the tallest peers (newer wallets first among them), not a peer that is itself still syncing
