@@ -380,10 +380,39 @@ jobs:
       - name: Set the minimum macOS version
         run: echo "MACOSX_DEPLOYMENT_TARGET=$(sw_vers -productVersion | cut -d. -f1).0" >> "$GITHUB_ENV"
 
+      # Homebrew has stopped shipping prebuilt Intel packages: installing Boost
+      # there builds 27 packages from source (cmake, llvm, rust...), which
+      # takes hours. On Intel, use the OpenSSL that comes with the runner and
+      # build Boost here (cached), without UPnP and ccache.
       - name: Install dependencies
         run: |
-          brew install boost openssl@3 miniupnpc automake ccache
-          if [ "${{ matrix.gui }}" = "true" ]; then brew install qt@5 qrencode; fi
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            brew install boost openssl@3 miniupnpc automake ccache
+            if [ "${{ matrix.gui }}" = "true" ]; then brew install qt@5 qrencode; fi
+            echo "CCACHE=ccache " >> "$GITHUB_ENV"
+          else
+            SSL="$(brew --prefix openssl@3)"
+            ls "$SSL/lib/libssl.a" "$SSL/lib/libcrypto.a"
+            echo "MAKE_DEPS=BOOST_PREFIX=$RUNNER_TEMP/boost OPENSSL_PREFIX=$SSL USE_UPNP=-" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/cache@v4
+        if: matrix.arch == 'x86_64'
+        id: boostcache
+        with:
+          path: ${{ runner.temp }}/boost
+          key: macos-${{ matrix.arch }}-boost1.83-${{ env.MACOSX_DEPLOYMENT_TARGET }}-v1
+
+      - name: Build static Boost 1.83
+        if: matrix.arch == 'x86_64' && steps.boostcache.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/boost.tar.gz" https://archives.boost.io/release/1.83.0/source/boost_1_83_0.tar.gz
+          tar -xzf "$RUNNER_TEMP/boost.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/boost_1_83_0"
+          ./bootstrap.sh --with-toolset=clang --with-libraries=system,filesystem,program_options,thread,chrono
+          ./b2 -j"$(sysctl -n hw.ncpu)" toolset=clang link=static threading=multi variant=release \
+            --prefix="$RUNNER_TEMP/boost" install > b2.log 2>&1 || { tail -50 b2.log; exit 1; }
+          ls "$RUNNER_TEMP/boost/lib"
 
       - uses: actions/cache@v4
         id: bdbcache
@@ -403,8 +432,10 @@ jobs:
           sed -i '' 's/__atomic_compare_exchange/__atomic_compare_exchange_db/g' src/dbinc/atomic.h
           grep -rl 'atomic_init(' src | xargs sed -i '' 's/atomic_init(/atomic_init_db(/g'
           # Its 2013 config.guess/config.sub don't know Apple Silicon; use automake's
-          AM="$(ls -d "$(brew --prefix automake)"/share/automake-* | head -n 1)"
-          cp "$AM/config.guess" "$AM/config.sub" dist/
+          # (Intel has no automake installed; the old scripts know Intel Macs)
+          if AM="$(ls -d "$(brew --prefix automake)"/share/automake-* 2>/dev/null | head -n 1)" && [ -n "$AM" ]; then
+            cp "$AM/config.guess" "$AM/config.sub" dist/
+          fi
           cd build_unix
           # 2012-era C: build it as such (-std=gnu89) and relax Clang's newer
           # errors; otherwise configure's own test programs fail to compile and
@@ -434,10 +465,10 @@ jobs:
           mkdir -p obj/zerocoin
           # STATIC=1 links Homebrew's static libraries, so the binary runs on
           # Macs without Homebrew
-          make -k -f makefile.osx -j"$(sysctl -n hw.ncpu)" STATIC=1 CXX="ccache clang++" CC="ccache clang" \
-            BDB_PREFIX="$RUNNER_TEMP/bdb"
+          make -k -f makefile.osx -j"$(sysctl -n hw.ncpu)" STATIC=1 CXX="${CCACHE}clang++" CC="${CCACHE}clang" \
+            BDB_PREFIX="$RUNNER_TEMP/bdb" $MAKE_DEPS
           strip 1337d
-          ccache -s
+          if [ -n "$CCACHE" ]; then ccache -s; fi
 
       - name: Check the binary
         run: |
