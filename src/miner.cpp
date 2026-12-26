@@ -572,7 +572,11 @@ void StakeMiner(CWallet *pwallet)
         int64_t nFees;
         std::unique_ptr<CBlock> pblock(CreateNewBlock(pwallet, true, &nFees));
         if (!pblock.get())
-            return;
+        {
+            // Try again: returning here ended staking until the next restart
+            MilliSleep(1000);
+            continue;
+        }
 
         // Trying to sign a block
         if (pblock->SignBlock(*pwallet, nFees))

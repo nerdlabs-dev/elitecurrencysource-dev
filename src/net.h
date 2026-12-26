@@ -263,6 +263,12 @@ public:
     CBlockIndex* pindexLastGetBlocksBegin;
     uint256 hashLastGetBlocksEnd;
     int64_t nLastGetBlocksTime; // when we last sent this peer a getblocks request
+    // Sync look-ahead (see PushGetBlocksAfter in main.cpp): the last block of
+    // each batch this peer announced whose blocks we haven't finished
+    // processing, oldest first, and the block we last asked it to continue from
+    std::deque<uint256> vSyncBatchEnds;
+    uint256 hashPrefetchFrom;
+    void ResetBlockPrefetch() { vSyncBatchEnds.clear(); hashPrefetchFrom = 0; }
     int nSyncStalls;            // stall watchdog firings in a row at the same height
     int nSyncStallHeight;       // our height at the last firing
     int nSyncContinueHeight;    // our height when we last asked for the next batch unprompted
@@ -325,6 +331,7 @@ public:
         pindexLastGetBlocksBegin = 0;
         hashLastGetBlocksEnd = 0;
         nLastGetBlocksTime = 0;
+        hashPrefetchFrom = 0;
         nSyncStalls = 0;
         nSyncStallHeight = -1;
         nSyncContinueHeight = -1;
@@ -406,6 +413,19 @@ public:
             LOCK(cs_inventory);
             if (!setInventoryKnown.count(inv))
                 vInventoryToSend.push_back(inv);
+        }
+    }
+
+    // Send this inventory even if we told the peer about it before. Used to
+    // answer getblocks: a peer that asks again (its earlier answer was lost, or
+    // it is syncing again) needs the same block list again, and the
+    // known-inventory filter used to drop all of it, so its sync stalled.
+    void PushInventoryAgain(const CInv& inv)
+    {
+        {
+            LOCK(cs_inventory);
+            setInventoryKnown.erase(inv);
+            vInventoryToSend.push_back(inv);
         }
     }
 

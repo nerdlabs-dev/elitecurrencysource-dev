@@ -46,6 +46,128 @@ err:
     return(ok);
 }
 
+// Read r and s from a DER-ish ECDSA signature the way Bitcoin does
+// (ecdsa_signature_parse_der_lax, from libsecp256k1's contrib): lengths and
+// tags are checked only as far as needed to find the two numbers, leading
+// zeroes are skipped, and anything after them is ignored. A number longer
+// than 32 bytes gives r = s = 0, which never verifies. Returns false only if
+// the two numbers can't be found at all.
+static bool ParseDERSignatureLax(const std::vector<unsigned char>& vchSig, unsigned char *r32, unsigned char *s32)
+{
+    const unsigned char *input = vchSig.empty() ? NULL : &vchSig[0];
+    size_t inputlen = vchSig.size();
+    size_t rpos, rlen, spos, slen;
+    size_t pos = 0;
+    size_t lenbyte;
+    bool fOverflow = false;
+
+    memset(r32, 0, 32);
+    memset(s32, 0, 32);
+
+    // Sequence tag byte
+    if (pos == inputlen || input[pos] != 0x30)
+        return false;
+    pos++;
+
+    // Sequence length bytes
+    if (pos == inputlen)
+        return false;
+    lenbyte = input[pos++];
+    if (lenbyte & 0x80) {
+        lenbyte -= 0x80;
+        if (lenbyte > inputlen - pos)
+            return false;
+        pos += lenbyte;
+    }
+
+    // Integer tag byte for R
+    if (pos == inputlen || input[pos] != 0x02)
+        return false;
+    pos++;
+
+    // Integer length for R
+    if (pos == inputlen)
+        return false;
+    lenbyte = input[pos++];
+    if (lenbyte & 0x80) {
+        lenbyte -= 0x80;
+        if (lenbyte > inputlen - pos)
+            return false;
+        while (lenbyte > 0 && input[pos] == 0) {
+            pos++;
+            lenbyte--;
+        }
+        if (lenbyte >= sizeof(size_t))
+            return false;
+        rlen = 0;
+        while (lenbyte > 0) {
+            rlen = (rlen << 8) + input[pos];
+            pos++;
+            lenbyte--;
+        }
+    } else {
+        rlen = lenbyte;
+    }
+    if (rlen > inputlen - pos)
+        return false;
+    rpos = pos;
+    pos += rlen;
+
+    // Integer tag byte for S
+    if (pos == inputlen || input[pos] != 0x02)
+        return false;
+    pos++;
+
+    // Integer length for S
+    if (pos == inputlen)
+        return false;
+    lenbyte = input[pos++];
+    if (lenbyte & 0x80) {
+        lenbyte -= 0x80;
+        if (lenbyte > inputlen - pos)
+            return false;
+        while (lenbyte > 0 && input[pos] == 0) {
+            pos++;
+            lenbyte--;
+        }
+        if (lenbyte >= sizeof(size_t))
+            return false;
+        slen = 0;
+        while (lenbyte > 0) {
+            slen = (slen << 8) + input[pos];
+            pos++;
+            lenbyte--;
+        }
+    } else {
+        slen = lenbyte;
+    }
+    if (slen > inputlen - pos)
+        return false;
+    spos = pos;
+
+    // Ignore leading zeroes in R and S
+    while (rlen > 0 && input[rpos] == 0) {
+        rlen--;
+        rpos++;
+    }
+    while (slen > 0 && input[spos] == 0) {
+        slen--;
+        spos++;
+    }
+
+    // Copy R and S, right-aligned in 32 bytes
+    if (rlen > 32 || slen > 32)
+        fOverflow = true;
+    if (!fOverflow) {
+        memcpy(r32 + 32 - rlen, input + rpos, rlen);
+        memcpy(s32 + 32 - slen, input + spos, slen);
+    } else {
+        memset(r32, 0, 32);   // an invalid signature, not a parse failure
+        memset(s32, 0, 32);
+    }
+    return true;
+}
+
 // Perform ECDSA key recovery (see SEC1 4.1.6) for curves over (mod p)-fields
 // recid selects which key is recovered
 // if check is non-zero, additional checks are performed
@@ -439,58 +561,53 @@ bool CKey::SetCompactSignature(uint256 hash, const std::vector<unsigned char>& v
     return false;
 }
 
-bool CKey::Verify(uint256 hash, const std::vector<unsigned char>& vchSigParam)
+bool CKey::Verify(uint256 hash, const std::vector<unsigned char>& vchSig)
 {
-	// Prevent the problem described here: https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2015-July/009697.html
-    // by removing the extra length bytes
-    std::vector<unsigned char> vchSig(vchSigParam.begin(), vchSigParam.end());
-    if (int(vchSig.size()) > 1 && vchSig[1] & 0x80)
-    {
-        unsigned char nLengthBytes = vchSig[1] & 0x7f;
-		
-		if (int(vchSig.size()) < 2 + nLengthBytes)
-            return false;
-
-        if (nLengthBytes > 4)
-        {
-            unsigned char nExtraBytes = nLengthBytes - 4;
-            for (unsigned char i = 0; i < nExtraBytes; i++)
-                if (vchSig[2 + i])
-                    return false;
-            vchSig.erase(vchSig.begin() + 2, vchSig.begin() + 2 + nExtraBytes);
-            vchSig[1] = 0x80 | (nLengthBytes - nExtraBytes);
-        }
-    }
-	if (vchSig.empty())
+    // Current OpenSSL refuses signatures that aren't encoded in strict DER, but
+    // signatures in blocks don't have to be, and wallets built on older OpenSSL
+    // accept them. Checking them strictly would let one such signature split
+    // new wallets from old ones (as in Bitcoin's CVE-2014-8275). So read r and s
+    // with the same lenient parser Bitcoin uses, and verify those. (It skips
+    // over-long length fields itself, which used to be trimmed off here first.)
+    unsigned char r32[32], s32[32];
+    if (!ParseDERSignatureLax(vchSig, r32, s32))
         return false;
-
-    // New versions of OpenSSL will reject non-canonical DER signatures. de/re-serialize first.
-    unsigned char *norm_der = NULL;
-    ECDSA_SIG *norm_sig = ECDSA_SIG_new();
-    const unsigned char* sigptr = &vchSig[0];
-    assert(norm_sig);
-    if (d2i_ECDSA_SIG(&norm_sig, &sigptr, vchSig.size()) == NULL)
+    ECDSA_SIG *sig = ECDSA_SIG_new();
+    BIGNUM *r = BN_bin2bn(r32, 32, NULL);
+    BIGNUM *s = BN_bin2bn(s32, 32, NULL);
+    if (sig == NULL || r == NULL || s == NULL || !ECDSA_SIG_set0(sig, r, s))
     {
-        /* As of OpenSSL 1.0.0p d2i_ECDSA_SIG frees and nulls the pointer on
-         * error. But OpenSSL's own use of this function redundantly frees the
-         * result. As ECDSA_SIG_free(NULL) is a no-op, and in the absence of a
-         * clear contract for the function behaving the same way is more
-         * conservative.
-         */
-        ECDSA_SIG_free(norm_sig);
+        BN_free(r);
+        BN_free(s);
+        ECDSA_SIG_free(sig);
         return false;
     }
-    int derlen = i2d_ECDSA_SIG(norm_sig, &norm_der);
-    ECDSA_SIG_free(norm_sig);
-    if (derlen <= 0)
-        return false;
-
     // -1 = error, 0 = bad sig, 1 = good
-    bool ret = ECDSA_verify(0, (unsigned char*)&hash, sizeof(hash), norm_der, derlen, pkey) == 1;
-    OPENSSL_free(norm_der);
-    return ret;
+    bool fOk = ECDSA_do_verify((unsigned char*)&hash, sizeof(hash), sig, pkey) == 1;
+    ECDSA_SIG_free(sig);
+    return fOk;
 }
 
+
+bool CKey::SetMasterKey(const std::string& strPrivKeyHex, const std::string& strPubKeyHex)
+{
+    std::vector<unsigned char> vchPrivKey = ParseHex(strPrivKeyHex);
+    try
+    {
+        if (vchPrivKey.size() == 32)
+        {
+            if (!SetSecret(CSecret(vchPrivKey.begin(), vchPrivKey.end()), false))
+                return false;
+        }
+        else if (vchPrivKey.empty() || !SetPrivKey(CPrivKey(vchPrivKey.begin(), vchPrivKey.end())))
+            return false;
+    }
+    catch (key_error&)
+    {
+        return false;
+    }
+    return GetPubKey() == CPubKey(ParseHex(strPubKeyHex));
+}
 
 bool CKey::VerifyCompact(uint256 hash, const std::vector<unsigned char>& vchSig)
 {

@@ -64,6 +64,9 @@ static const int MIN_SYNC_PEER_VERSION = 30000;
  *  sync node and don't count when peers agree on the chain height, and while
  *  still downloading the chain orphan fill-in only goes to 3.0+ wallets. */
 static const bool STRICT_SYNC_PEER_VERSION = false;
+/** An announcement of at least this many blocks from the sync peer is a
+ *  download batch (the answer to getblocks), not news of a new block */
+static const unsigned int SYNC_PREFETCH_MIN_BATCH = 10;
 /** While we are this many blocks behind the height our peers agree on, we
  *  don't hand out blocks (getblocks/getheaders), so our own download goes faster */
 static const int CATCHING_UP_BLOCKS = 144;
@@ -1571,6 +1574,12 @@ public:
             READWRITE(nVersion);
         READWRITE(vHave);
     )
+
+    /** Put a block in front of the list: the first block the peer should look for */
+    void PushFront(const uint256& hashBlock)
+    {
+        vHave.insert(vHave.begin(), hashBlock);
+    }
 
     void SetNull()
     {

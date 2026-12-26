@@ -47,6 +47,19 @@ public:
         }
         return ret;
     }
+    size_type erase(const key_type& x)
+    {
+        if (!set.erase(x))
+            return 0;
+        // compare with operator< only (CInv has no ==)
+        for (typename std::deque<T>::iterator it = queue.begin(); it != queue.end(); ++it)
+            if (!(*it < x) && !(x < *it))
+            {
+                queue.erase(it);
+                break;
+            }
+        return 1;
+    }
     size_type max_size() const { return nMaxSize; }
     size_type max_size(size_type s)
     {

@@ -2,6 +2,20 @@
 ===============
 
 
+v3.0.0.3 (Pre Release)
+
+Fix - signatures in blocks are read with Bitcoin's lenient parser: current OpenSSL refuses some old-style encodings that older wallets accept, so one such block could have split new wallets from old ones
+Faster sync - look-ahead: the next batch of blocks is requested as soon as the current one is announced, so it downloads while this one is checked (one batch ahead at most)
+Fix - a peer that asks for the same blocks again gets the full list again (it got an empty answer, and its sync stalled)
+Changed - at most 2 inbound connections from one IP address (this computer is exempt)
+Fix - setstakesplitthreshold: the limit (1,337,000) was below the default (10,000,000), so once changed it could never be put back; now 1 to 25,000,000, and "default" restores the default
+Fix - staking keeps going if a block can't be created once (it stopped until the next restart)
+Fix - network stake weight read slightly too high
+Fix - the wallet's unlock code crashed if its unlock state was ever copied
+Changed - closing the wallet hides every window and shows "Elite is shutting down..." until it has finished
+Changed - sendalert and -checkpointkey accept the 64-character hex key, and refuse a key that isn't the one built into the wallet
+
+
 v3.0.0.2 (Pre Release)
 
 Builds on current systems: OpenSSL 3, Boost 1.66 to 1.92, GCC 13+, Clang/Xcode, Qt 5.15, miniupnpc 2.2.8+

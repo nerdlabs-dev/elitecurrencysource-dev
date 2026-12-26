@@ -147,10 +147,15 @@ bool CAlert::RelayTo(CNode* pnode) const
     return false;
 }
 
+const char* CAlert::MasterPubKey()
+{
+    return fTestNet ? pszTestKey : pszMainKey;
+}
+
 bool CAlert::CheckSignature() const
 {
     CKey key;
-    if (!key.SetPubKey(ParseHex(fTestNet ? pszTestKey : pszMainKey)))
+    if (!key.SetPubKey(ParseHex(MasterPubKey())))
         return error("CAlert::CheckSignature() : SetPubKey failed");
     if (!key.Verify(Hash(vchMsg.begin(), vchMsg.end()), vchSig))
         return error("CAlert::CheckSignature() : verify signature failed");

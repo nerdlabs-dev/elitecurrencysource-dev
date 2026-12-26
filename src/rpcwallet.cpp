@@ -156,10 +156,16 @@ double GetPoSKernelPS2(const CBlockIndex* pindex)
     {
         if (pindex->IsProofOfStake())
         {
-            dStakeKernelsTriedAvg += GetDifficulty(pindex) * 4294967296.0;
-            nStakesTime += pindexPrevStake ? (pindexPrevStake->nTime - pindex->nTime) : 0;
+            // Pair each stake's difficulty with the time it took (since the
+            // stake before it). (Was off by one: 72 stakes' difficulty was
+            // divided by the time of 71, so the weight read too high.)
+            if (pindexPrevStake)
+            {
+                dStakeKernelsTriedAvg += GetDifficulty(pindexPrevStake) * 4294967296.0;
+                nStakesTime += pindexPrevStake->nTime - pindex->nTime;
+                nStakesHandled++;
+            }
             pindexPrevStake = pindex;
-            nStakesHandled++;
         }
 
         pindex = pindex->pprev;
@@ -1837,14 +1843,25 @@ Value setstakesplitthreshold(const Array& params, bool fHelp)
 {
     if (fHelp || params.size() != 1)
         throw runtime_error(
-            "setstakesplitthreshold <1 - 25,000,000>\n"
-            "This will set the output size of your stakes to never be below this number\n");
-    
-	uint64_t nStakeSplitThreshold = boost::lexical_cast<int>(params[0].get_str());
+            "setstakesplitthreshold <1 - 25000000 | default>\n"
+            "A stake is paid back in two pieces when half of it is more than this many coins.\n"
+            "Saved in the wallet; \"default\" goes back to 10000000.\n");
+
+    uint64_t nStakeSplitThreshold = DEFAULT_STAKE_SPLIT_THRESHOLD;
+    std::string strThreshold = params[0].get_str();
+    if (strThreshold != "default")
+    {
+        // digits only: a sign, a decimal point or a comma isn't a coin count
+        if (strThreshold.empty() || strThreshold.size() > 9 || strThreshold.find_first_not_of("0123456789") != std::string::npos)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Threshold must be a whole number of coins (no commas), or default");
+        nStakeSplitThreshold = boost::lexical_cast<uint64_t>(strThreshold);
+    }
 	if (pwalletMain->IsLocked())
         throw JSONRPCError(RPC_WALLET_UNLOCK_NEEDED, "Error: Unlock wallet to use this feature");
-    if (nStakeSplitThreshold > 1337000)
-		return "out of range - setting split threshold failed";
+    // The limit was 1,337,000, below the default of 10,000,000: once changed,
+    // the threshold could never be put back
+    if (nStakeSplitThreshold < 1 || nStakeSplitThreshold > MAX_STAKE_SPLIT_THRESHOLD)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Threshold must be from 1 to 25000000 coins, or default");
 	
 	CWalletDB walletdb(pwalletMain->strWalletFile);
 	LOCK(pwalletMain->cs_wallet);
@@ -1856,7 +1873,8 @@ Value setstakesplitthreshold(const Array& params, bool fHelp)
 		result.push_back(Pair("split stake threshold set to ", int(pwalletMain->nStakeSplitThreshold)));
 		if(fFileBacked)
 		{
-			walletdb.WriteStakeSplitThreshold(nStakeSplitThreshold);
+			if (!walletdb.WriteStakeSplitThreshold(nStakeSplitThreshold))
+				throw JSONRPCError(RPC_WALLET_ERROR, "Threshold changed, but it could not be saved to wallet.dat");
 			result.push_back(Pair("saved to wallet.dat ", "true"));
 		}
 		else

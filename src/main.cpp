@@ -2447,6 +2447,38 @@ static void PruneOrphanBlocks()
     }
 }
 
+// Sync look-ahead (from FlapX). Block download used to be stop-and-wait: only
+// when the last block of a batch had been checked and stored did we ask for the
+// next batch, then sat idle while the request went out, the list of blocks came
+// back, we asked for them and the peer read them from disk and sent them.
+//
+// Now the next batch is asked for as soon as we know where the current one
+// ends: the request names the batch's last block (which the peer has, though we
+// haven't processed it yet), followed by our usual locator in case the peer has
+// since moved off that block. Only ever one batch ahead (see the "inv" and
+// "block" handlers), so a peer never has to queue more than that for us.
+static void PushGetBlocksAfter(CNode* pnode, const uint256& hashAfter)
+{
+    CBlockLocator locator(pindexBest);
+    locator.PushFront(hashAfter);
+
+    pnode->hashPrefetchFrom = hashAfter;
+    pnode->nLastGetBlocksTime = GetTime();
+    if (fDebug)
+        printf("sync look-ahead: asking %s for the blocks after %s\n", pnode->addrName.c_str(), hashAfter.ToString().substr(0,20).c_str());
+    pnode->PushMessage("getblocks", locator, uint256(0));
+}
+
+// Has the look-ahead already asked this peer for what follows our newest block?
+// Then its end-of-batch signal needs no answer: a second request would only
+// make it list, and us download, the same blocks again.
+static bool LookAheadCovers(const CNode* pnode)
+{
+    return IsSyncNode(pnode) &&
+           (!pnode->vSyncBatchEnds.empty() ||
+            (pnode->hashPrefetchFrom != 0 && pindexBest && pnode->hashPrefetchFrom == pindexBest->GetBlockHash()));
+}
+
 bool ProcessBlock(CNode* pfrom, CBlock* pblock)
 {
     // Check for duplicate
@@ -2521,7 +2553,7 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
 
         // Ask this guy to fill in what we're missing. (STRICT_SYNC_PEER_VERSION,
         // off for now: while still downloading the chain, only a 3.0+ wallet.)
-        if (pfrom && (!STRICT_SYNC_PEER_VERSION || PeerClientVersion(pfrom) >= MIN_SYNC_PEER_VERSION || !IsInitialBlockDownload()))
+        if (pfrom && !LookAheadCovers(pfrom) && (!STRICT_SYNC_PEER_VERSION || PeerClientVersion(pfrom) >= MIN_SYNC_PEER_VERSION || !IsInitialBlockDownload()))
         {
             pfrom->PushGetBlocks(pindexBest, GetOrphanRoot(pblock2));
             // ppcoin: getblocks may not obtain the ancestor block rejected
@@ -2541,6 +2573,10 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
     vWorkQueue.push_back(hash);
     for (unsigned int i = 0; i < vWorkQueue.size(); i++)
     {
+        // Connecting a long run of orphans can take a while; let shutdown stop
+        // it (the rest stay in the orphan pool)
+        if (fShutdown)
+            break;
         uint256 hashPrev = vWorkQueue[i];
         for (multimap<uint256, CBlock*>::iterator mi = mapOrphanBlocksByPrev.lower_bound(hashPrev);
              mi != mapOrphanBlocksByPrev.upper_bound(hashPrev);
@@ -3458,6 +3494,26 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             }
         }
         CTxDB txdb("r");
+
+        // Sync look-ahead: is this a fresh download batch from our sync peer
+        // (many blocks, ending in one we have neither got nor asked for)?
+        // Worked out before the loop below asks for the blocks.
+        bool fNewBatch = false;
+        uint256 hashBatchEnd = 0;
+        if (nLastBlock != (unsigned int)(-1) && IsSyncNode(pfrom))
+        {
+            unsigned int nBlocks = 0;
+            BOOST_FOREACH(const CInv& inv, vInv)
+                if (inv.type == MSG_BLOCK)
+                    nBlocks++;
+            const CInv& invLast = vInv[nLastBlock];
+            if (nBlocks >= SYNC_PREFETCH_MIN_BATCH && !mapAlreadyAskedFor.count(invLast) && !AlreadyHave(txdb, invLast))
+            {
+                fNewBatch = true;
+                hashBatchEnd = invLast.hash;
+            }
+        }
+
         for (unsigned int nInv = 0; nInv < vInv.size(); nInv++)
         {
             const CInv &inv = vInv[nInv];
@@ -3487,7 +3543,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                 pfrom->AskFor(inv, inv.type == MSG_BLOCK && IsSyncNode(pfrom));
             }
             else if (inv.type == MSG_BLOCK && mapOrphanBlocks.count(inv.hash)) {
-                if (!STRICT_SYNC_PEER_VERSION || PeerClientVersion(pfrom) >= MIN_SYNC_PEER_VERSION || !IsInitialBlockDownload())
+                if (!LookAheadCovers(pfrom) && (!STRICT_SYNC_PEER_VERSION || PeerClientVersion(pfrom) >= MIN_SYNC_PEER_VERSION || !IsInitialBlockDownload()))
                     pfrom->PushGetBlocks(pindexBest, GetOrphanRoot(mapOrphanBlocks[inv.hash]));
             } else if (nInv == nLastBlock) {
                 CBlockIndex* pindexInv = mapBlockIndex[inv.hash];
@@ -3498,8 +3554,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                     // that is ahead of us is the "send me getblocks" signal at the end
                     // of a batch. 2.0.1.2 and 3.0.0 servers always name their last
                     // proof-of-work block (17280), so asking from that block again
-                    // got nowhere. Continue from our own tip instead.
-                    pfrom->PushGetBlocks(pindexBest, uint256(0));
+                    // got nowhere. Continue from our own tip instead (unless the
+                    // look-ahead has already asked for what comes next).
+                    if (!LookAheadCovers(pfrom))
+                        pfrom->PushGetBlocks(pindexBest, uint256(0));
                 }
                 else
                 // In case we are on a very long side-chain, it is possible that we already have
@@ -3512,6 +3570,16 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
 
             // Track requests for our stuff
             Inventory(inv.hash);
+        }
+
+        // Sync look-ahead: with no other batch waiting, ask for the one after
+        // this straight away. (With one already waiting, the next request goes
+        // out when the batch in front has been processed: "block" handler.)
+        if (fNewBatch)
+        {
+            pfrom->vSyncBatchEnds.push_back(hashBatchEnd);
+            if (pfrom->vSyncBatchEnds.size() == 1)
+                PushGetBlocksAfter(pfrom, hashBatchEnd);
         }
     }
 
@@ -3573,7 +3641,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
                     pfrom->PushInventory(CInv(MSG_BLOCK, hashBestChain));
                 break;
             }
-            pfrom->PushInventory(CInv(MSG_BLOCK, pindex->GetBlockHash()));
+            pfrom->PushInventoryAgain(CInv(MSG_BLOCK, pindex->GetBlockHash()));
             if (--nLimit <= 0)
             {
                 // When this block is requested, we'll send an inv that'll make them
@@ -3721,6 +3789,20 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         if (ProcessBlock(pfrom, &block))
             mapAlreadyAskedFor.erase(inv);
         if (block.nDoS) pfrom->Misbehaving(block.nDoS);
+
+        // Sync look-ahead: that was the last block of the batch in front. If
+        // it became our newest block, the batch went in cleanly: ask for the
+        // batch after the one now downloading. If it didn't (a rejected block,
+        // a fork), or this is no longer the sync peer, drop the look-ahead and
+        // let the normal requests and the stall watchdog take over.
+        if (!pfrom->vSyncBatchEnds.empty() && hashBlock == pfrom->vSyncBatchEnds.front())
+        {
+            pfrom->vSyncBatchEnds.pop_front();
+            if (!IsSyncNode(pfrom) || !pindexBest || pindexBest->GetBlockHash() != hashBlock)
+                pfrom->ResetBlockPrefetch();
+            else if (pfrom->vSyncBatchEnds.size() == 1 && pfrom->vSyncBatchEnds.back() != pfrom->hashPrefetchFrom)
+                PushGetBlocksAfter(pfrom, pfrom->vSyncBatchEnds.back());
+        }
 
         // While catching up, a line every 1000 blocks with the download speed
         // and how much of it is our own checking and storing of blocks (the
@@ -4117,6 +4199,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
             pto->fStartSync = false;
             pto->pindexLastGetBlocksBegin = NULL;
             pto->hashLastGetBlocksEnd = 0;
+            pto->ResetBlockPrefetch();
             pto->PushGetBlocks(pindexBest, uint256(0));
         }
 
@@ -4153,6 +4236,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                            nBestHeight, pto->addrName.c_str(), pto->nKnownHeight);
                     pto->pindexLastGetBlocksBegin = NULL;
                     pto->hashLastGetBlocksEnd = 0;
+                    pto->ResetBlockPrefetch();
                     pto->PushGetBlocks(pindexBest, uint256(0));
                 }
             }
@@ -4178,6 +4262,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                 int64_t nLastGetBlocksTime = pto->nLastGetBlocksTime;
                 pto->pindexLastGetBlocksBegin = NULL;
                 pto->hashLastGetBlocksEnd = 0;
+                pto->ResetBlockPrefetch();
                 pto->PushGetBlocks(pindexBest, uint256(0));
                 pto->nLastGetBlocksTime = nLastGetBlocksTime;
             }

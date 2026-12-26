@@ -90,6 +90,7 @@ public:
     bool AppliesTo(int nVersion, std::string strSubVerIn) const;
     bool AppliesToMe() const;
     bool RelayTo(CNode* pnode) const;
+    static const char* MasterPubKey();   // the key alerts must be signed with
     bool CheckSignature() const;
     bool ProcessAlert(bool fThread = true);
 

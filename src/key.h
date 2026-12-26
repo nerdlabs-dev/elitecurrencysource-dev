@@ -133,6 +133,10 @@ public:
     bool SetPrivKey(const CPrivKey& vchPrivKey);
     bool SetSecret(const CSecret& vchSecret, bool fCompressed = false);
     CSecret GetSecret(bool &fCompressed) const;
+    // Read a master private key (alerts, sync-checkpoints) given as hex: the
+    // 64-character secret, or the longer form makekeypair prints. False unless
+    // it is the private half of strPubKeyHex.
+    bool SetMasterKey(const std::string& strPrivKeyHex, const std::string& strPubKeyHex);
     CPrivKey GetPrivKey() const;
     bool SetPubKey(const CPubKey& vchPubKey);
     CPubKey GetPubKey() const;

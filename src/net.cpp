@@ -37,6 +37,8 @@ using namespace std;
 using namespace boost;
 
 static const int MAX_OUTBOUND_CONNECTIONS = 8;
+// Most inbound connections accepted from one IP address (local ones excepted)
+static const int MAX_INBOUND_PER_IP = 2;
 
 void ThreadMessageHandler2(void* parg);
 void ThreadSocketHandler2(void* parg);
@@ -831,6 +833,7 @@ void ThreadSocketHandler2(void* parg)
             SOCKET hSocket = accept(hListenSocket, (struct sockaddr*)&sockaddr, &len);
             CAddress addr;
             int nInbound = 0;
+            int nInboundSameIP = 0;
 
             if (hSocket != INVALID_SOCKET)
                 if (!addr.SetSockAddr((const struct sockaddr*)&sockaddr))
@@ -840,7 +843,11 @@ void ThreadSocketHandler2(void* parg)
                 LOCK(cs_vNodes);
                 BOOST_FOREACH(CNode* pnode, vNodes)
                     if (pnode->fInbound)
+                    {
                         nInbound++;
+                        if ((CNetAddr)pnode->addr == (CNetAddr)addr)
+                            nInboundSameIP++;
+                    }
             }
 
             if (hSocket == INVALID_SOCKET)
@@ -856,6 +863,13 @@ void ThreadSocketHandler2(void* parg)
             else if (CNode::IsBanned(addr))
             {
                 printf("connection from %s dropped (banned)\n", addr.ToString().c_str());
+                closesocket(hSocket);
+            }
+            else if (nInboundSameIP >= MAX_INBOUND_PER_IP && !addr.IsLocal())
+            {
+                // One address could otherwise take every inbound slot. Two
+                // wallets behind one internet connection still both fit.
+                printf("connection from %s dropped (already %d from this address)\n", addr.ToString().c_str(), nInboundSameIP);
                 closesocket(hSocket);
             }
             else
@@ -2104,6 +2118,7 @@ void ReleaseSyncNode(CNode* pnode, int64_t nSeconds)
 {
     pnode->nSyncAvoidUntil = GetTime() + nSeconds;
     pnode->nSyncReleases++;
+    pnode->ResetBlockPrefetch();
     LOCK(cs_vNodes);
     if (pnode == pnodeSync)
         pnodeSync = NULL;   // ThreadMessageHandler picks a new one
